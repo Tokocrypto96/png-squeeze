@@ -10,7 +10,7 @@ It reads every screenshot in a set of eight and rewrites each one losslessly
 in as few bytes as it can — every pixel's R, G, B and A decode exactly as
 they were, including the colour of fully transparent pixels.
 
-Practice-set score: **704,892** (house baseline fixed-paeth: ~420,000;
+Practice-set score: **708,065** (house baseline fixed-paeth: ~420,000;
 make.fun's scale: 666,670).
 
 ## How it works
@@ -21,18 +21,18 @@ make.fun's scale: 666,670).
 2. **Colour-type reduction**, always exact: palette (≤ 256 distinct RGBA
    colours, frequency-ordered, with tRNS), grey, grey+alpha, RGB, or RGBA.
 3. **Filter search**: one pass computes all five PNG filters per row and
-   keeps them; the strategies (fixed None/Sub/Up/Average/Paeth and
-   minimum-signed-sum adaptive) are assembled by copying and ranked by
-   zlib level 6 size.
-4. **DEFLATE**: a two-pass lazy-matching LZ77 tokenizer (hash chains, with
-   a cost-aware lazy decision on small inputs) encoded by a hand-written
-   dynamic-Huffman DEFLATE encoder with block splitting (2,048 / 8,192
-   tokens), raced against several zlib level 9 variants (memLevel 7/8/9,
-   filtered strategy); the smallest stream wins.
+   keeps them; the strategies (fixed None/Up/Paeth and minimum-signed-sum
+   adaptive) are assembled by copying and ranked by zlib level 6 size.
+4. **DEFLATE**: zlib level 9 at memLevels 4/5/6 (plus the filtered
+   strategy for large RGB), raced — only on a winning RGB candidate zlib
+   already squeezes below 2% — against a lazy-matching LZ77 tokenizer
+   (hash chains) encoded by a hand-written dynamic-Huffman DEFLATE
+   encoder with block splitting (1,024 / 2,048 / 4,096 / 8,192 tokens);
+   the smallest stream wins.
 
 Everything is deterministic: no wall clock, no environment input, no reads
 outside `/input` and `/bot` — two runs produce byte-identical outputs, and
-the whole set finishes in about 40 seconds, inside the 60-second budget.
+the whole set finishes in about 11 seconds, inside the 60-second budget.
 
 ## Run it
 

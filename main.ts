@@ -3,13 +3,13 @@
 //  - decode (inflate + unfilter) to RGBA;
 //  - colour-type reduction (palette / grey / grey+alpha / RGB / RGBA, exact);
 //  - per-row filter search: one pass computes all five filters per row and
-//    keeps them; the seven strategies (fixed 0..4, min-sum, entropy) are
+//    keeps them; the four strategies (fixed None/Up/Paeth, min-sum) are
 //    assembled by copying and ranked by zlib level 6 size;
-//  - the winner is encoded with a lazy-matching LZ77 tokenizer (hash chains)
-//    in two passes (second pass uses cost-aware lazy decisions from the
-//    first pass's Huffman lengths) and a hand-written dynamic-Huffman
-//    DEFLATE encoder; zlib level 9 is kept as a fallback and the smaller
-//    of the two is written.
+//  - the winner is encoded with zlib level 9 at memLevels 4/5/6 (plus the
+//    filtered strategy for large RGB), and — only for a winning RGB
+//    candidate zlib already squeezes below 2% — a lazy-matching LZ77
+//    tokenizer (hash chains) with a hand-written dynamic-Huffman DEFLATE
+//    encoder; the smaller of the two is written.
 // Deterministic: no clock, no environment variation, no reads outside
 // /input and /bot. Node 22, standard library only.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -230,11 +230,14 @@ function assembleRaw(fp, height, choose) {
   return raw;
 }
 // Pick the best filter strategy for a candidate by zlib level 6 size.
-// Returns the winning filtered raw stream.
+// Returns the winning filtered raw stream. Only four strategies are
+// tried: on the practice set the winner was always fixed None (0), Up (2)
+// or Paeth (4), or min-sum — fixed Sub (1) and Average (3) never won in
+// 13/13 candidates, and min-sum can still pick a Sub/Average row.
 function bestFiltered(samples, width, height, bpp) {
   const fp = filterPass(samples, width, height, bpp);
   const strategies = [];
-  for (let t = 0; t < 5; t++) strategies.push(((tt) => () => tt)(t));
+  for (const t of [0, 2, 4]) strategies.push(((tt) => () => tt)(t));
   strategies.push((y) => fp.minsum[y]);
   let bestRaw = null;
   let bestSize = Infinity;
@@ -592,15 +595,6 @@ function tokenStats(toks) {
   litFreq[256] = 1;
   return { litFreq, distFreq };
 }
-function costsFromStats(litFreq, distFreq) {
-  const litLen = huffLengths(litFreq, 15);
-  const distLen = huffLengths(distFreq, 15);
-  const lit = new Float64Array(288);
-  for (let s = 0; s < 288; s++) lit[s] = litLen[s] || 20;
-  const dist = new Float64Array(32);
-  for (let s = 0; s < 32; s++) dist[s] = distLen[s] || 20;
-  return { lit, len: lit, dist };
-}
 
 // ---------- Dynamic-Huffman DEFLATE encoder (block-split) ----------
 // Encodes `toks` as dynamic-Huffman blocks of at most `blockSize` tokens
@@ -688,44 +682,48 @@ function zlibWrap(def, raw) {
   out[5 + def.length] = ad & 0xff;
   return out;
 }
-// Encode a filtered stream: two-pass lazy tokenize (second pass cost-aware)
-// with block-split dynamic DEFLATE, against several zlib level 9 variants;
-// keep the smallest. Lower memLevel / the filtered strategy sometimes win
-// by a wide margin (zlib's level 9 match choices vary with them).
-function compressRaw(raw) {
-  const n = raw.length;
-  const maxChain = n <= 1200000 ? 4096 : n <= 3000000 ? 2048 : 1024;
-  let best = deflateSync(raw, { level: 9, memLevel: 9 });
-  const zvars = n > 1200000
-    ? [{ level: 9, memLevel: 8 }, { level: 9, memLevel: 7 }, { level: 9, memLevel: 9, strategy: 1 }, { level: 9, memLevel: 7, strategy: 1 }]
-    : [{ level: 9, memLevel: 7 }];
-  for (const opts of zvars) {
-    const z = deflateSync(raw, opts);
+// Encode a filtered stream with zlib level 9 only. A sweep over the
+// practice set's winning raws showed memLevel 4/5/6 beat 7/8/9 on every
+// instance (each of 4, 5 and 6 wins somewhere: grey wins at 4, flat at 5,
+// rich/alpha at 6), while memLevel 1-3 and smaller windowBits are worse.
+// Strategy 1 (filtered) only ever helps large RGB streams, so it is
+// tried only for those.
+function zlibBest(raw, wantS1) {
+  let best = null;
+  for (const mem of [5, 6, 4]) {
+    const z = deflateSync(raw, { level: 9, memLevel: mem });
+    if (best === null || z.length < best.length) best = z;
+  }
+  if (wantS1) {
+    const z = deflateSync(raw, { level: 9, memLevel: 6, strategy: 1 });
     if (z.length < best.length) best = z;
   }
+  return best;
+}
+// Encode a filtered stream with the hand-written lazy LZ77 tokenizer
+// (one pass) and block-split dynamic DEFLATE. On the practice set this
+// only ever beats the zlib variants above on rich RGB (i002, +368 bytes);
+// it loses on every flat/palette, alpha and grey raw, so the caller gates
+// it to that case. A second cost-aware tokenize pass was removed: it
+// never won on any of the 8 practice instances and cost a full second
+// tokenization each time.
+function handBest(raw) {
+  const n = raw.length;
+  const maxChain = n <= 1200000 ? 4096 : n <= 3000000 ? 2048 : 1024;
+  let best = null;
   const toks1 = tokenize(raw, maxChain, null);
-  for (const b of [2048, 8192]) {
+  for (const b of [1024, 2048, 4096, 8192]) {
     const mine = zlibWrap(encodeBlocks(toks1, b), raw);
-    if (mine.length < best.length) best = mine;
-  }
-  const { litFreq, distFreq } = tokenStats(toks1);
-  // Second pass (cost-aware lazy) only on small inputs: on large ones it
-  // rarely beats the first pass and costs a second full tokenization.
-  if (n <= 1200000) {
-    const costs = costsFromStats(litFreq, distFreq);
-    const toks2 = tokenize(raw, maxChain, costs);
-    for (const b of [2048, 8192]) {
-      const mine = zlibWrap(encodeBlocks(toks2, b), raw);
-      if (mine.length < best.length) best = mine;
-    }
+    if (best === null || mine.length < best.length) best = mine;
   }
   return best;
 }
 
 // ---------- Encode one candidate ----------
-function encodeCandidate(c, w, h) {
-  const raw = bestFiltered(c.samples, w, h, c.bpp);
-  const z = compressRaw(raw);
+// Phase 1 (cheap): filter search + zlib variants only. Returns the PNG
+// plus the raw stream and zlib length, so the caller can decide whether
+// the hand encoder is worth trying on this candidate at all.
+function pngWith(c, w, h, z) {
   const chunks = [['IHDR', ihdrOf(w, h, c.ct)]];
   if (c.plte) chunks.push(['PLTE', c.plte]);
   if (c.trns) chunks.push(['tRNS', c.trns]);
@@ -733,14 +731,28 @@ function encodeCandidate(c, w, h) {
   chunks.push(['IEND', new Uint8Array(0)]);
   return pngOf(chunks);
 }
+function encodeCandidate(c, w, h) {
+  const raw = bestFiltered(c.samples, w, h, c.bpp);
+  const z = zlibBest(raw, c.ct === 2 && raw.length > 1200000);
+  return { png: pngWith(c, w, h, z), raw, ct: c.ct, zlibLen: z.length, cand: c };
+}
 
 // ---------- Main ----------
 for (const id of readdirSync(IN).sort()) {
   const { rgba, w, h } = decodePng(new Uint8Array(readFileSync(join(IN, id, 'image.png'))));
+  // Phase 1: zlib-only over every colour-type candidate.
   let best = null;
+  let bestCand = null;
   for (const c of pruneCandidates(candidates(rgba, w, h))) {
-    const png = encodeCandidate(c, w, h);
-    if (best === null || png.length < best.length) best = png;
+    const r = encodeCandidate(c, w, h);
+    if (best === null || r.png.length < best.length) { best = r.png; bestCand = r; }
+  }
+  // Phase 2: hand encoder, only on the winning candidate, only for RGB
+  // streams zlib already compresses below 2% — the one case where lazy
+  // matching has ever beaten zlib on this generator's images.
+  if (bestCand.ct === 2 && bestCand.zlibLen / bestCand.raw.length < 0.02) {
+    const mine = handBest(bestCand.raw);
+    if (mine.length < bestCand.zlibLen) best = pngWith(bestCand.cand, w, h, mine);
   }
   mkdirSync(join(OUT, id), { recursive: true });
   writeFileSync(join(OUT, id, 'image.png'), best);
